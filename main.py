@@ -1,116 +1,168 @@
-import os, json, time, random, re, requests
+import os
+import time
+import threading
+import requests
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")
+STORE_CHAT_ID = os.getenv("STORE_CHAT_ID")  # المتجر اللي الناس بتشوف فيه
+ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID")  # المتجر الخاص اللي انت بتنشر فيه
 API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# ملف التخزين
-DB_FILE = "games.json"
+games = {}  # game_id -> {title, apk_name, apk_url, image}
+offset = 0
 
-# كلمات ممنوعة - فحص اللي داخل واللي طالع
-BAD_WORDS = ["sex", "porn", "xxx", "18+", "casino", "betting"]
+# ================= الفحص اللي داخل واللي طالع =================
+def check_file(data, file_name):
+    if not data:
+        return False, "الملف فاضي"
+    if not file_name.endswith(".apk"):
+        return False, "مش APK"
+    if len(data) < 1000000:  # اصغر من 1 ميجا يبقى بايظ
+        return False, "حجمه صغير"
+    if not data.startswith(b'PK'):  # الـ APK لازم يبدأ بـ PK
+        return False, "مش ملف APK حقيقي"
+    return True, "سليم"
 
-def load_db():
-    if os.path.exists(DB_FILE):
-        with open(DB_FILE, encoding="utf-8") as f:
-            return json.load(f)
-    return {"games": [], "queue": []}
-
-def save_db(db):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(db, f, ensure_ascii=False, indent=2)
-
-def clean_text(text):
-    # بيسمح بالعربي والانجليزي
-    return re.sub(r"[^\w\s\u0600-\u06FF]", " ", text.lower())
-
-def is_clean(game):
-    # فحص اللي داخل واللي طالع
-    text = (game.get("title","") + " " + game.get("desc","")).lower()
-    for w in BAD_WORDS:
-        if w in text:
-            return False
-    return True
-
-def is_duplicate(db, game):
-    for g in db["games"]:
-        if g["title"].strip().lower() == game["title"].strip().lower():
-            return True
-    return False
-
-# مصادر قانونية مفتوحة المصدر بس
-def fetch_open_source():
-    games = []
-    # 1. itch.io - العاب مجانية مفتوحة
+def download_and_check(apk_url):
     try:
-        r = requests.get("https://itch.io/games/free/tag-open-source", timeout=15)
-        # هنا بنجيب من RSS بعدين، دي نسخة مبسطة للتجربة
+        data = requests.get(apk_url, timeout=120).content
+        return data
     except:
-        pass
-    # 2. GitHub - مشاريع العاب مفتوحة
-    try:
-        r = requests.get("https://api.github.com/search/repositories?q=topic:game+topic:open-source&sort=stars&per_page=20", timeout=15)
-        for repo in r.json().get("items", []):
-            games.append({
-                "title": repo["name"],
-                "developer": repo["owner"]["login"],
-                "type": "open-source",
-                "desc": repo.get("description") or "",
-                "url": repo["html_url"],
-                "image": repo["owner"]["avatar_url"]
-            })
-    except Exception as e:
-        print("fetch error:", e)
-    return games
+        return None
 
-def send_to_channel(game):
-    # ارسال للقناة - صورة + اسم + مطور + نوع + زرار
-    caption = f"🎮 {game['title']}\n\n👨‍💻 المطور: {game['developer']}\n🏷️ النوع: {game['type']}\n\nاضغط /start في البوت للتحميل الخاص"
-    data = {
-        "chat_id": CHANNEL_ID,
-        "photo": game.get("image", ""),
-        "caption": caption
-    }
-    requests.post(f"{API}/sendPhoto", data=data)
-
-def send_private(chat_id, game):
-    # التحميل في السر - في الخاص مش في القناة
-    text = f"🎮 {game['title']}\nرابط التحميل الخاص بيك:\n{game['url']}"
+def send_message(chat_id, text):
     requests.post(f"{API}/sendMessage", data={"chat_id": chat_id, "text": text})
 
-def search_games(db, query):
-    # بحث بالاسم والمطور والنوع
-    q = query.lower()
-    result = []
-    for g in db["games"]:
-        if q in g["title"].lower() or q in g["developer"].lower() or q in g["type"].lower():
-            result.append(g)
-    return result
+def edit_message(chat_id, message_id, text):
+    requests.post(f"{API}/editMessageText", data={
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text
+    })
+
+# ================= اللي داخل: حد نشر لعبة =================
+def do_publish(msg):
+    chat_id = msg["chat"]["id"]
+    doc = msg.get("document")
+    if not doc:
+        return
+
+    # هات الملف اللي اتنشر وافحصه
+    file_info = requests.get(f"{API}/getFile", params={"file_id": doc["file_id"]}).json()
+    if "result" not in file_info:
+        return
+    file_path = file_info["result"]["file_path"]
+    data = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}").content
+
+    ok, reason = check_file(data, doc["file_name"])
+    if not ok:
+        send_message(chat_id, f"❌ اللعبة مرفوضة: {reason}")
+        return
+
+    game_id = doc["file_id"][:10]
+    photo_id = ""
+    if "photo" in msg:
+        photo_id = msg["photo"][-1]["file_id"]
+
+    # خزن اللعبة عشان اللي يحمل يلاقيها
+    # هنخزن الـ file_id بتاع تليجرام نفسه عشان نبعته بسرعة
+    games[game_id] = {
+        "title": doc["file_name"],
+        "apk_name": doc["file_name"],
+        "file_id": doc["file_id"],
+        "apk_url": None,
+        "image": photo_id
+    }
+
+    # انشرها في المتجر تلقائي
+    requests.post(f"{API}/sendPhoto", data={
+        "chat_id": STORE_CHAT_ID,
+        "photo": photo_id,
+        "caption": f"🎮 {doc['file_name']}",
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": "⬇️ تحميل", "callback_data": f"download_{game_id}"}
+            ]]
+        }
+    })
+
+# ================= اللي طالع: حد داس تحميل في المتجر =================
+def do_download(chat_id, game_id, callback_id):
+    if game_id not in games:
+        send_message(chat_id, "❌ اللعبة مش موجودة")
+        return
+
+    game = games[game_id]
+
+    # رد على الزرار
+    requests.post(f"{API}/answerCallbackQuery", data={
+        "callback_query_id": callback_id,
+        "text": "جارى التحميل... ⏳"
+    })
+
+    # رسالة شريط التحميل زي بلاي ستور - في نفس المتجر مش في الخاص
+    m = requests.post(f"{API}/sendMessage", data={
+        "chat_id": chat_id,
+        "text": "⬇️ جارى التحميل...\n▓░░░░░░░░░ 0%"
+    }).json()
+    if "result" not in m:
+        return
+    load_msg_id = m["result"]["message_id"]
+
+    # شريط النسبة المئوية
+    for p in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]:
+        bar = "▓" * (p // 10) + "░" * (10 - p // 10)
+        edit_message(chat_id, load_msg_id, f"⬇️ جارى التحميل...\n{bar} {p}%")
+        time.sleep(0.5)
+
+    # هات الملف وافحصه قبل ما تبعته - فحص اللي طالع
+    file_info = requests.get(f"{API}/getFile", params={"file_id": game["file_id"]}).json()
+    file_path = file_info["result"]["file_path"]
+    apk_data = requests.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}").content
+
+    ok, reason = check_file(apk_data, game["apk_name"])
+    if not ok:
+        edit_message(chat_id, load_msg_id, f"❌ التحميل فشل: {reason}، جرب لعبة تانية")
+        return
+
+    edit_message(chat_id, load_msg_id, "✅ تم التحميل، جارى التثبيت...")
+
+    # ابعت الـ APK بس في نفس المتجر، مفيش لينك خالص
+    requests.post(f"{API}/sendDocument", data={
+        "chat_id": chat_id,
+        "caption": f"🎮 {game['title']}\nدوس عليها عشان تتثبت"
+    }, files={"document": (game["apk_name"], apk_data)})
+
+# ================= استقبال الرسايل - كذا حاجة في نفس الوقت =================
+def handle_updates():
+    global offset
+    try:
+        r = requests.get(f"{API}/getUpdates", params={"offset": offset, "timeout": 10}).json()
+    except:
+        return
+
+    for u in r.get("result", []):
+        offset = u["update_id"] + 1
+
+        # 1. حد داس تحميل -> خيط لوحده
+        if "callback_query" in u:
+            cb = u["callback_query"]
+            chat_id = cb["message"]["chat"]["id"]
+            game_id = cb["data"].replace("download_", "")
+            threading.Thread(target=do_download, args=(chat_id, game_id, cb["id"]), daemon=True).start()
+
+        # 2. حد نشر لعبة في متجر الادمن -> خيط لوحده برضو
+        if "message" in u:
+            msg = u["message"]
+            chat_id = msg.get("chat", {}).get("id")
+            if str(chat_id) == str(ADMIN_CHAT_ID) and "document" in msg:
+                threading.Thread(target=do_publish, args=(msg,), daemon=True).start()
 
 def main():
-    db = load_db()
-    # 1. جيب العاب جديدة
-    new_games = fetch_open_source()
-    for g in new_games:
-        if is_clean(g) and not is_duplicate(db, g):
-            db["queue"].append(g)
-            db["games"].append(g)
-    save_db(db)
-
-    # 2. ابعت لعبة واحدة بس كل مرة
-    # الورك فلو هيشتغل كل 29 دقيقة، فهيبعت لعبة واحدة
-    if db["queue"]:
-        game = db["queue"].pop(0)
-        # فحص تاني قبل النشر - اللي طالع
-        if is_clean(game):
-            send_to_channel(game)
-            print(f"Sent: {game['title']}")
-        save_db(db)
-    else:
-        print("Queue empty")
-
-    # 3. انتظار عشوائي عشان ميبانش روبوت
-    time.sleep(random.randint(5, 20))
+    print("البوت شغال...")
+    while True:
+        handle_updates()
+        time.sleep(1)
 
 if __name__ == "__main__":
     main()
