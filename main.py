@@ -107,7 +107,7 @@ def auto():
     for i, game in enumerate(today):
         ok = publish(game)
         if ok:
-            sent_ids.append(game["id'])
+            sent_ids.append(game['id'])
             save_sent(sent_ids)
 
         if i == len(today)-1: break
