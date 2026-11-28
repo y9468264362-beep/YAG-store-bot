@@ -1,29 +1,28 @@
-name: YAG Run 29 Min
+name: شغل البوت 6 ساعات
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '*/29 * * * *'
+    - cron: '0 */6 * * *'
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 360
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: جلب الكود
+        uses: actions/checkout@v4
+
+      - name: تثبيت بايثون
+        uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: pip install -r requirements.txt
-      - name: شغل البوت 6 ساعات
-        run: python main.py
+
+      - name: تثبيت المكتبات
+        run: pip install -r requirements.txt
+
+      - name: تشغيل البوت
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-      - name: حفظ الالعاب
-        run: |
-          git config user.name "bot"
-          git config user.email "bot@bot.com"
-          git add games.json
-          git commit -m "update games" || true
-          git push || true
+        run: python main.py
