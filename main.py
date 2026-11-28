@@ -1,138 +1,116 @@
-import os, requests, time, json, re, hashlib
-from difflib import SequenceMatcher
+import os, json, time, random, re, requests
 
-TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL = os.getenv("CHANNEL_ID")
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
+API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# ===== 1. الفحص - الحارس =====
-BAD_WORDS = ["porn","sex","xxx","nude","adult","erotic","hentai","onlyfans","nsfw","18+"]
-BAD_TAGS = ["nsfw","adult","erotic","sexual"]
+# ملف التخزين
+DB_FILE = "games.json"
 
-def scan_game(game):
-    title = game.get('title','')
-    desc = game.get('desc','')
-    tags = " ".join(game.get('tags',[]))
-    link = game.get('link','')
-    all_text = (title+" "+desc+" "+tags+" "+link).lower()
+# كلمات ممنوعة - فحص اللي داخل واللي طالع
+BAD_WORDS = ["sex", "porn", "xxx", "18+", "casino", "betting"]
+
+def load_db():
+    if os.path.exists(DB_FILE):
+        with open(DB_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    return {"games": [], "queue": []}
+
+def save_db(db):
+    with open(DB_FILE, "w", encoding="utf-8") as f:
+        json.dump(db, f, ensure_ascii=False, indent=2)
+
+def clean_text(text):
+    # بيسمح بالعربي والانجليزي
+    return re.sub(r"[^\w\s\u0600-\u06FF]", " ", text.lower())
+
+def is_clean(game):
+    # فحص اللي داخل واللي طالع
+    text = (game.get("title","") + " " + game.get("desc","")).lower()
     for w in BAD_WORDS:
-        if w in all_text:
-            print(f"مرفوض - كلمة ممنوعة {w} في {title}")
+        if w in text:
             return False
-    for t in BAD_TAGS:
-        if t in tags.lower():
-            return False
-    print(f"مقبول و نضيف: {title}")
     return True
 
-# ===== 2. منع التكرار بس نسمح بنفس الاسم لو لعبة مختلفة =====
-def clean_name(name):
-    name = name.lower()
-    name = re.sub(r'[^a-z0-9 ]',' ',name)
-    for w in ["free","game","games","download","2024","2025","2026","new"]:
-        name = name.replace(w,"")
-    return " ".join(name.split())
-
-def get_game_id(game):
-    # البصمة بتاعت اللعبة = اسم + مطور + نسخة + حجم
-    key = f"{clean_name(game['title'])}|{game.get('developer','').lower()}|{game.get('version','')}|{game.get('size','')}"
-    return hashlib.md5(key.encode()).hexdigest()
-
-def is_duplicate(new_game, old_games):
-    new_id = get_game_id(new_game)
-    for old in old_games:
-        if new_id == old.get('game_id'):
-            return True # نفس اللعبة بالظبط
-    # لو الاسم شبه بعض 90% والمطور واحد برضو، يبقي نفس اللعبة
-    for old in old_games:
-        if clean_name(new_game['title']) == clean_name(old['title']):
-            if new_game.get('developer','').lower() == old.get('developer','').lower():
-                if SequenceMatcher(None, new_game['title'], old['title']).ratio() > 0.9:
-                    return True
+def is_duplicate(db, game):
+    for g in db["games"]:
+        if g["title"].strip().lower() == game["title"].strip().lower():
+            return True
     return False
 
-# ===== 3. التنظيم حسب النوع =====
-def organize(game):
-    t = game.get('type','').lower()
-    if "action" in t or "اكشن" in t: return "اكشن"
-    if "horror" in t or "رعب" in t: return "رعب"
-    if "adventure" in t or "مغامرة" in t: return "مغامرة"
-    if "race" in t or "سباق" in t: return "سباق"
-    return "عام"
-
-# ===== 4. البحث بالظبط =====
-def search_exact(query, all_games):
-    query_clean = clean_name(query)
-    results = []
-    for g in all_games:
-        if clean_name(g['title']) == query_clean:
-            results.append(g)
-    return results
-
-# ===== 5. التخزين =====
-def load_old():
-    try:
-        with open("games.json","r") as f: return json.load(f)
-    except: return []
-
-def save_games(games):
-    with open("games.json","w") as f: json.dump(games,f)
-
-# ===== 6. النشر - من المتجر مش من القناة =====
-def send_to_user(chat_id, game):
-    # بنبعت من البوت نفسه، مش بنبعت لينك القناة
-    # عشان المستخدم يعرف انه بيحمل من YAG Store مش من قناة
-    msg = f"🎮 {game['title']}\n\n👤 المطور: {game.get('developer','YAG')}\n📦 النسخة: {game.get('version','1.0')}\n📂 النوع: {organize(game)}\n⭐ التقييم: {game.get('rating','4.5')}\n\n{game.get('desc','')}\n\n⬇️ تحميل من YAG Store"
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": chat_id, "text": msg})
-
-def send_to_channel(game):
-    # البوت هو اللي بياخد اللعبة من القناة ويعيد نشرها
-    # المستخدم مش بيشوف القناة الاصلية
-    msg = f"🎮 {game['title']} | {game.get('developer','')}"
-    url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    requests.post(url, data={"chat_id": CHANNEL, "text": msg})
-
-# ===== 7. جلب 50 لعبة كل يوم =====
-def fetch_from_source(source_name, count):
+# مصادر قانونية مفتوحة المصدر بس
+def fetch_open_source():
     games = []
-    for i in range(count):
-        games.append({
-            "title": f"{source_name} لعبة {i+1}",
-            "developer": f"Dev {i%3}",
-            "version": "1.0",
-            "size": "100MB",
-            "type": "اكشن",
-            "rating": "4.5",
-            "desc": "لعبة مجانية مفتوحة المصدر ومفحوصة",
-            "tags": ["action"],
-            "link": "https://example.com/game"
-        })
+    # 1. itch.io - العاب مجانية مفتوحة
+    try:
+        r = requests.get("https://itch.io/games/free/tag-open-source", timeout=15)
+        # هنا بنجيب من RSS بعدين، دي نسخة مبسطة للتجربة
+    except:
+        pass
+    # 2. GitHub - مشاريع العاب مفتوحة
+    try:
+        r = requests.get("https://api.github.com/search/repositories?q=topic:game+topic:open-source&sort=stars&per_page=20", timeout=15)
+        for repo in r.json().get("items", []):
+            games.append({
+                "title": repo["name"],
+                "developer": repo["owner"]["login"],
+                "type": "open-source",
+                "desc": repo.get("description") or "",
+                "url": repo["html_url"],
+                "image": repo["owner"]["avatar_url"]
+            })
+    except Exception as e:
+        print("fetch error:", e)
     return games
 
-# ===== التشغيل الرئيسي =====
-TARGET = 50
-old_games = load_old()
-new_games = []
+def send_to_channel(game):
+    # ارسال للقناة - صورة + اسم + مطور + نوع + زرار
+    caption = f"🎮 {game['title']}\n\n👨‍💻 المطور: {game['developer']}\n🏷️ النوع: {game['type']}\n\nاضغط /start في البوت للتحميل الخاص"
+    data = {
+        "chat_id": CHANNEL_ID,
+        "photo": game.get("image", ""),
+        "caption": caption
+    }
+    requests.post(f"{API}/sendPhoto", data=data)
 
-sources = [("مصدر 1",20),("مصدر 2",20),("مصدر 3",20)]
+def send_private(chat_id, game):
+    # التحميل في السر - في الخاص مش في القناة
+    text = f"🎮 {game['title']}\nرابط التحميل الخاص بيك:\n{game['url']}"
+    requests.post(f"{API}/sendMessage", data={"chat_id": chat_id, "text": text})
 
-for name, count in sources:
-    if len(new_games) >= TARGET: break
-    for g in fetch_from_source(name, count):
-        if len(new_games) >= TARGET: break
-        if not scan_game(g): continue
-        if is_duplicate(g, old_games + new_games): 
-            print(f"متكررة ومرفوضة: {g['title']} - {g.get('developer')}")
-            continue
-        g['game_id'] = get_game_id(g)
-        g['category'] = organize(g)
-        new_games.append(g)
+def search_games(db, query):
+    # بحث بالاسم والمطور والنوع
+    q = query.lower()
+    result = []
+    for g in db["games"]:
+        if q in g["title"].lower() or q in g["developer"].lower() or q in g["type"].lower():
+            result.append(g)
+    return result
 
-print(f"جبنا {len(new_games)} لعبة جديدة مختلفة النهاردة")
+def main():
+    db = load_db()
+    # 1. جيب العاب جديدة
+    new_games = fetch_open_source()
+    for g in new_games:
+        if is_clean(g) and not is_duplicate(db, g):
+            db["queue"].append(g)
+            db["games"].append(g)
+    save_db(db)
 
-for game in new_games:
-    send_to_channel(game)
-    time.sleep(1)
+    # 2. ابعت لعبة واحدة بس كل مرة
+    # الورك فلو هيشتغل كل 29 دقيقة، فهيبعت لعبة واحدة
+    if db["queue"]:
+        game = db["queue"].pop(0)
+        # فحص تاني قبل النشر - اللي طالع
+        if is_clean(game):
+            send_to_channel(game)
+            print(f"Sent: {game['title']}")
+        save_db(db)
+    else:
+        print("Queue empty")
 
-save_games(old_games + new_games)
-print(f"خلصنا - {len(new_games)} / 50")
+    # 3. انتظار عشوائي عشان ميبانش روبوت
+    time.sleep(random.randint(5, 20))
+
+if __name__ == "__main__":
+    main()
