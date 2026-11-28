@@ -1,128 +1,132 @@
-import os, time, json, requests, random, threading, zipfile, io
+import os, time, random, requests, json, zipfile, io, math
 
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("CHANNEL_ID")
-API = f"https://api.telegram.org/bot{BOT_TOKEN}"
-
-SENT_FILE = "sent.json"
-
-def load_sent():
-    try:
-        with open(SENT_FILE) as f: return json.load(f)
-    except: return []
-
-def save_sent(data):
-    with open(SENT_FILE, "w") as f: json.dump(data, f)
-
-sent_ids = load_sent()
-
-# كلمات الرفض - عربي وانجليزي
-BAD = ["sex","porn","xxx","nude","adult","erotic","hentai","onlyfans",
-"سكس","بورن","اباحي","اباحية","جنس","عارية","للكبار","18+","+18"]
-
-def is_bad(text):
-    text = text.lower()
-    return any(w in text for w in BAD)
+TOKEN = os.getenv("BOT_TOKEN")
+CHANNEL = os.getenv("CHANNEL_ID")
 
 def send_msg(text):
-    requests.post(f"{API}/sendMessage", data={"chat_id": CHANNEL_ID, "text": text})
-
-def fetch_games():
-    r = requests.get("https://f-droid.org/api/v1/packages.json", timeout=30).json()
-    games = []
-    for pkg, info in r.items():
-        if "Games" not in info.get("metadata", {}).get("categories", []):
-            continue
-        if not info.get("versions"): continue
-        latest = info["versions"][0]
-        title = info.get("metadata", {}).get("name", {}).get("en-US", pkg)
-        summary = info.get("metadata", {}).get("summary", {}).get("en-US", "")
-        desc = info.get("metadata", {}).get("description", {}).get("en-US", "")
-        # فحص اباحي
-        if is_bad(title + " " + summary + " " + desc):
-            continue
-        apk_url = f"https://f-droid.org/repo/{latest.get('file', {}).get('name','')}"
-        # لازم يبقى apk بس
-        if not apk_url.endswith(".apk"):
-            continue
-        icon = info.get("metadata", {}).get("icon", {}).get("en-US", {}).get("name","")
-        icon_url = f"https://f-droid.org/repo/{icon}" if icon else ""
-        games.append({"id": pkg, "title": title, "summary": summary, "apk_url": apk_url, "icon_url": icon_url})
-    return games
-
-def check_apk_ok(data):
-    # 1. لازم يبقى ملف apk حقيقي مش html ولا فاضي
-    if len(data) < 50000: return False
-    if not data.startswith(b'PK\x03\x04'): return False
-    # 2. يتأكد انه شغال - يفتح كـ zip ويتأكد فيه AndroidManifest
     try:
-        z = zipfile.ZipFile(io.BytesIO(data))
-        names = z.namelist()
-        if "AndroidManifest.xml" not in names: return False
+        requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMessage", data={"chat_id": CHANNEL, "text": text}, timeout=20)
+    except: pass
+
+# ===== فحص سريع - اقل من دقيقة =====
+def fast_check(content, name):
+    print(f"🔍 بفحص اللي داخل: {name}")
+    start = time.time()
+    # 1. فحص اللي داخل: هل هو APK اصلا؟
+    if not content.startswith(b'PK'):
+        print("❌ اللي داخل بايظ - مش APK")
+        return False
+    try:
+        z = zipfile.ZipFile(io.BytesIO(content))
+        if "AndroidManifest.xml" not in z.namelist():
+            print("❌ اللي داخل بايظ - مفيش Manifest")
+            return False
+        # فحص سريع بس، مش بنفك كله
+        print(f"✅ اللي داخل سليم - خد {time.time()-start:.1f} ثانية")
         return True
-    except:
+    except Exception as e:
+        print(f"❌ اللي داخل بايظ: {e}")
         return False
 
-def publish(game):
-    print(f"بحمل {game['title']}...")
-    try:
-        apk = requests.get(game["apk_url"], timeout=180).content
-    except: return False
-
-    # فحص انه apk وشغال
-    if not check_apk_ok(apk):
-        print(f"مرفوض - مش apk سليم: {game['title']}")
+def check_sent(response, name):
+    # 2. فحص اللي طالع: هل وصل تليجرام ولا لأ؟
+    if response.status_code == 200 and response.json().get("ok"):
+        print(f"✅ اللي طالع سليم - {name} وصلت تليجرام")
+        return True
+    else:
+        print(f"❌ اللي طالع بايظ - {name} موصلتش: {response.text[:200]}")
         return False
 
-    size_mb = len(apk) / 1024 / 1024
-    print(f"تمام - {game['title']} - {size_mb:.1f} MB - اي مساحة مقبولة")
+def smart_split(content):
+    MAX = 49 * 1024 * 1024
+    size = len(content)
+    if size <= MAX:
+        return [content]
+    parts = []
+    start = 0
+    while start < size:
+        end = min(start + MAX, size)
+        parts.append(content[start:end])
+        start = end
+    print(f"🧠 قسمت لـ {len(parts)} حتت: 49 - 49 - لحد ما خلص")
+    return parts
 
-    # صورة اللعبة
-    icon_data = None
-    if game["icon_url"]:
-        try: icon_data = requests.get(game["icon_url"], timeout=20).content
-        except: pass
+def send_game(name, desc, apk_url):
+    print(f"\n=== بجيب: {name} ===")
+    res = requests.get(apk_url, timeout=120)
+    content = res.content
 
-    caption = f"🎮 {game['title']}\n\n{game['summary'][:250]}\n\n📦 الحجم: {size_mb:.1f} MB\n📱 أندرويد - APK جاهز\n⬇️ دوس على الملف عشان يتحمل"
+    # فحص اللي داخل - سريع
+    if not fast_check(content, name):
+        print("هسيبها واشوف اللي بعدها")
+        return False
 
-    # 1. ابعت صورة اللعبة الأول
-    if icon_data:
-        requests.post(f"{API}/sendPhoto", data={"chat_id": CHANNEL_ID, "caption": caption}, files={"photo": ("icon.png", icon_data)})
+    # قسمهم بره قبل ما تبعت
+    parts = smart_split(content)
+    caption = f"🎮 {name}\n\n{desc}\n\n💰 مجاني"
 
-    # 2. ابعت الملف جاهز للتحميل
-    res = requests.post(f"{API}/sendDocument", data={"chat_id": CHANNEL_ID, "caption": "⬇️ حمل من هنا 👆"}, files={"document": (f"{game['title']}.apk", apk)})
-    return res.status_code == 200
+    # لو حتة واحدة - ابعتها على طول
+    if len(parts) == 1:
+        print("49 او اقل - هبعت على طول")
+        files = {"document": (f"{name}.apk", parts[0])}
+        r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendDocument", data={"chat_id": CHANNEL, "caption": caption}, files=files, timeout=300)
+        return check_sent(r, name)
 
-def auto():
-    # أول ما يشتغل
-    send_msg("✅ البوت اشتغل 🎮")
-    time.sleep(2)
+    # لو متقسمة - جمعهم بره، اختارهم، ابعتهم كلهم في رسالة واحدة
+    # 5 ولا 6 على حسب الحسبة بتاعته
+    print(f"متقسمة - هجمع الـ {len(parts)} حتت بره وبعتهم في رسالة واحدة")
+    media = []
+    files = {}
+    for idx, part in enumerate(parts):
+        part_name = f"{name} Part {idx+1}.apk"
+        files[f"doc{idx}"] = (part_name, part)
+        item = {"type": "document", "media": f"attach://doc{idx}"}
+        if idx == 0:
+            item["caption"] = f"{caption}\n\n📦 متقسم على {len(parts)} حتت - التطبيق هيجمعهم لوحده"
+        media.append(item)
 
-    all_games = fetch_games()
-    fresh = [g for g in all_games if g["id"] not in sent_ids]
-    random.shuffle(fresh)
-    today = fresh[:50]
-    print(f"هبعت {len(today)} لعبة")
+    data = {"chat_id": CHANNEL, "media": json.dumps(media)}
+    r = requests.post(f"https://api.telegram.org/bot{TOKEN}/sendMediaGroup", data=data, files=files, timeout=300)
+    return check_sent(r, name)
 
-    for i, game in enumerate(today):
-        ok = publish(game)
-        if ok:
-            sent_ids.append(game['id'])
-            save_sent(sent_ids)
-
-        if i == len(today)-1: break
-
-        # نظام التوقيت: 1440 دقيقة / 50 لعبة = 28.8
-        # بنخليها عشوائي بين 24 و 33 دقيقة عشان تبان طبيعية
-        wait = random.randint(24, 33)
-        print(f"هستنى {wait} دقيقة...")
-        time.sleep(wait * 60)
-
-    time.sleep(3600)
+BAD = ["sex", "porn", "xxx", "nude", "adult", "erotic", "hentai", "onlyfans", "عارية", "جنس", "اباحية", "اباحي", "بورن", "سكس", "18+", "+18", "للكبار"]
+def is_bad(t):
+    return any(b in t.lower() for b in BAD)
 
 def main():
-    threading.Thread(target=auto, daemon=True).start()
-    while True: time.sleep(1)
+    send_msg("انا اشتغلت ✅")
+    time.sleep(2)
+    while True:
+        try:
+            r = requests.get("https://f-droid.org/api/v1/packages.json", timeout=60)
+            data = r.json()
+            games = []
+            for pkg, info in data.items():
+                meta = info.get("metadata", {})
+                name = meta.get("name", {}).get("en-US", pkg)
+                desc = meta.get("summary", {}).get("en-US", "")
+                if is_bad(name + " " + desc): continue
+                pkgs = info.get("packages", [])
+                if not pkgs: continue
+                apk_name = pkgs[0].get("apkName", "")
+                if apk_name:
+                    games.append((name, desc, f"https://f-droid.org/repo/{apk_name}"))
+            random.shuffle(games)
+
+            # امشي لعبة لعبة
+            for name, desc, apk_url in games:
+                ok = send_game(name, desc, apk_url)
+                if ok:
+                    send_msg(f"✅ خلصت {name}")
+                    # اهم حاجة: بعد ما يخلص، يستنى 10 دقايق لوحده
+                    print("⏳ هستنى 10 دقايق لوحده قبل اللعبة اللي بعدها...")
+                    time.sleep(600)  # 10 دقايق = 600 ثانية
+                else:
+                    time.sleep(5)
+
+        except Exception as e:
+            print("خطأ:", e)
+            time.sleep(60)
 
 if __name__ == "__main__":
     main()
