@@ -36,53 +36,31 @@ def check_file(file_name, caption=""):
     text = (file_name + " " + caption).lower()
     for w in BAD_WORDS:
         if w in text:
-            return False, "فيها حاجة عيب"
-    return True, "سليمة"
+            return False
+    return True
 
 def send_message(chat_id, text):
     requests.post(f"{API}/sendMessage", data={"chat_id": chat_id, "text": text})
 
-def edit_message(chat_id, message_id, text):
-    requests.post(f"{API}/editMessageText", data={"chat_id": chat_id, "message_id": message_id, "text": text})
-
-def get_keyboard(game_id):
-    return json.dumps({
-        "inline_keyboard": [[
-            {"text": "⬇️ تحميل", "callback_data": f"download_{game_id}"}
-        ]]
-    })
-
-# ================= البوت هو اللي يروح يجيب لوحده من F-Droid =================
-# F-Droid ده متجر مفتوح المصدر، ألعابه مسموح تنشرها
-
 def fetch_fdroid_games():
     try:
-        # هات قايمة كل التطبيقات مفتوحة المصدر
         r = requests.get("https://f-droid.org/api/v1/packages.json", timeout=30).json()
         all_games = []
         for pkg_name, info in r.items():
-            # أندرويد بس + ألعاب بس
             cats = info.get("metadata", {}).get("categories", [])
             if "Games" not in cats:
                 continue
-            
-            # خد آخر نسخة بس
             versions = info.get("versions", [])
             if not versions:
                 continue
             latest = versions[0]
-            
             title = info.get("metadata", {}).get("name", {}).get("en-US", pkg_name)
             summary = info.get("metadata", {}).get("summary", {}).get("en-US", "")
             apk_url = f"https://f-droid.org/repo/{latest.get('file', {}).get('name', '')}"
             icon = info.get("metadata", {}).get("icon", {}).get("en-US", {}).get("name", "")
             icon_url = f"https://f-droid.org/repo/{icon}" if icon else ""
-            
-            # الفحص: لو فيها حاجة عيب متاخدهاش من الأول
-            ok, _ = check_file(title, summary)
-            if not ok:
+            if not check_file(title, summary):
                 continue
-
             all_games.append({
                 "id": pkg_name,
                 "title": title,
@@ -96,104 +74,72 @@ def fetch_fdroid_games():
         return []
 
 def publish_one_game(game):
-    # حمل الـ APK
+    print(f"بحمل: {game['title']} ...")
     try:
-        apk_data = requests.get(game["apk_url"], timeout=60).content
-        if len(apk_data) < 100000:
-            return False
+        apk_data = requests.get(game["apk_url"], timeout=120).content
     except:
         return False
-
-    # حمل الصورة
+    if len(apk_data) < 100000 or len(apk_data) > 50 * 1024 * 1024:
+        print(f"تخطيت {game['title']} - الحجم {len(apk_data)//1024//1024} ميجا")
+        return False
     icon_data = None
     if game["icon_url"]:
         try:
             icon_data = requests.get(game["icon_url"], timeout=20).content
         except:
             icon_data = None
-
     game_id = game["id"][:20].replace(".", "_")
-    games[game_id] = {
-        "title": game["title"],
-        "apk_name": f"{game['title']}.apk",
-        "apk_url": game["apk_url"],
-        "image_url": game["icon_url"]
-    }
+    games[game_id] = {"title": game["title"], "apk_url": game["apk_url"]}
     save_json(GAMES_FILE, games)
-
-    caption = f"🎮 {game['title']}\n\n{game['summary'][:200]}\n\n📱 أندرويد | مفتوح المصدر"
-
-    # ابعت بالصورة بتاعتها
+    caption = f"🎮 {game['title']}\n\n{game['summary'][:200]}\n\n📱 أندرويد | مفتوح المصدر\n⬇️ دوس على الملف عشان يتحمل ويتثبت"
+    files = {"document": (f"{game['title']}.apk", apk_data)}
     if icon_data:
-        requests.post(f"{API}/sendPhoto", data={
-            "chat_id": CHANNEL_ID,
-            "caption": caption,
-            "reply_markup": get_keyboard(game_id)
-        }, files={"photo": ("icon.png", icon_data)})
+        files["thumb"] = ("icon.png", icon_data)
+    res = requests.post(f"{API}/sendDocument", data={
+        "chat_id": CHANNEL_ID,
+        "caption": caption
+    }, files=files)
+    if res.status_code == 200:
+        print(f"اتنشرت: {game['title']}")
+        return True
     else:
-        requests.post(f"{API}/sendMessage", data={
-            "chat_id": CHANNEL_ID,
-            "text": caption,
-            "reply_markup": get_keyboard(game_id)
-        })
-    return True
+        print(f"فشل النشر: {res.text[:200]}")
+        return False
 
 def auto_publisher():
-    print("الناشر التلقائي شغال... 50 لعبة في اليوم")
-    while True:
-        # هات الألعاب اللي لسه متبعتتش
-        all_games = fetch_fdroid_games()
-        fresh = [g for g in all_games if g["id"] not in sent_ids]
-        random.shuffle(fresh)
-        
-        # خد 50 لعبة بس لليوم ده
-        today_games = fresh[:50]
-        print(f"هبعت {len(today_games)} لعبة النهاردة")
+    print("الناشر التلقائي شغال...")
 
-        for game in today_games:
-            ok = publish_one_game(game)
-            if ok:
-                sent_ids.append(game["id"])
-                save_json(SENT_FILE, sent_ids)
-                print(f"اتنشرت: {game['title']}")
+    # ===== يبدأ على طول أول ما يشتغل، ميستناش =====
+    # 1. ابعت رسالة انه اشتغل عشان تتأكد
+    send_message(CHANNEL_ID, "✅ البوت اشتغل، وهبدأ أبعت الألعاب دلوقتي... 🎮")
+    time.sleep(2)
 
-            # 1440 / 50 = 28.8 دقيقة
-            # هنخليها عشوائي من 24 لـ 33 دقيقة عشان تليجرام ميعرفش انها ثابتة
-            wait_min = random.randint(24, 33)
-            print(f"هستنى {wait_min} دقيقة للعبة اللي بعدها...")
-            time.sleep(wait_min * 60)
-        
-        # خلص الـ 50، استنى لليوم اللي بعده
-        print("خلصت الـ 50، هستنى بكرة...")
-        time.sleep(60 * 60)
+    # 2. هات الألعاب
+    all_games = fetch_fdroid_games()
+    fresh = [g for g in all_games if g["id"] not in sent_ids]
+    random.shuffle(fresh)
+    today_games = fresh[:50]
+    print(f"هبعت {len(today_games)} لعبة النهاردة")
 
-# ================= اللي طالع: حد داس تحميل =================
-def do_download(chat_id, game_id, callback_id):
-    if game_id not in games:
-        send_message(chat_id, "❌ اللعبة مش موجودة")
-        return
-    game = games[game_id]
-    requests.post(f"{API}/answerCallbackQuery", data={
-        "callback_query_id": callback_id,
-        "text": "جارى التحميل... ⏳"
-    })
-    m = requests.post(f"{API}/sendMessage", data={
-        "chat_id": chat_id,
-        "text": "⬇️ جارى التحميل...\n▓░░░░░░░░░ 0%"
-    }).json()
-    if "result" not in m:
-        return
-    load_msg_id = m["result"]["message_id"]
-    for p in [10, 20, 30, 40, 50, 60, 70, 80, 90, 100]:
-        bar = "▓" * (p // 10) + "░" * (10 - p // 10)
-        edit_message(chat_id, load_msg_id, f"⬇️ جارى التحميل...\n{bar} {p}%")
-        time.sleep(0.5)
-    edit_message(chat_id, load_msg_id, "✅ تم التحميل، جارى التثبيت...")
-    # بنبعت الـ APK من اللينك بتاع F-Droid عشان هو اللعبة نفسها
-    requests.post(f"{API}/sendMessage", data={
-        "chat_id": chat_id,
-        "text": f"🎮 {game['title']}\n\nلينك التحميل المباشر:\n{game['apk_url']}"
-    })
+    for i, game in enumerate(today_games):
+        ok = publish_one_game(game)
+        if ok:
+            sent_ids.append(game["id"])
+            save_json(SENT_FILE, sent_ids)
+
+        # أول لعبة اتبعتت خلاص فوق
+        # لو دي آخر لعبة، متستناش
+        if i == len(today_games) - 1:
+            break
+
+        # بعد أول لعبة، استنى عشوائي 24 لـ 33 دقيقة
+        # 1440 / 50 = 28.8
+        wait_min = random.randint(24, 33)
+        print(f"هستنى {wait_min} دقيقة للعبة اللي بعدها...")
+        time.sleep(wait_min * 60)
+
+    print("خلصت الـ 50، هستنى بكرة...")
+    time.sleep(60 * 60)
 
 def handle_updates():
     global offset
@@ -203,15 +149,9 @@ def handle_updates():
         return
     for u in r.get("result", []):
         offset = u["update_id"] + 1
-        if "callback_query" in u:
-            cb = u["callback_query"]
-            chat_id = cb["message"]["chat"]["id"]
-            game_id = cb["data"].replace("download_", "")
-            threading.Thread(target=do_download, args=(chat_id, game_id, cb["id"]), daemon=True).start()
 
 def main():
     print("البوت شغال...")
-    # شغل الناشر التلقائي في خيط لوحده
     threading.Thread(target=auto_publisher, daemon=True).start()
     while True:
         handle_updates()
