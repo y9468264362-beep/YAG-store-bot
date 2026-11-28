@@ -1,14 +1,14 @@
-name: YAG Run 6 Hours
+name: YAG Run 29 Min
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0,6,12,18 * * *'
+    - cron: '*/29 * * * *'
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
-    timeout-minutes: 360
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -20,3 +20,10 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+      - name: حفظ الالعاب
+        run: |
+          git config user.name "bot"
+          git config user.email "bot@bot.com"
+          git add games.json
+          git commit -m "update games" || true
+          git push || true
